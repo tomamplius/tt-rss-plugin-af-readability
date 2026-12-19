@@ -3,6 +3,7 @@ require_once __DIR__ . "/vendor/autoload.php";
 
 use \fivefilters\Readability\Readability;
 use \fivefilters\Readability\Configuration;
+use \Masterminds\HTML5;
 
 class Af_Readability extends Plugin {
 
@@ -100,8 +101,12 @@ class Af_Readability extends Plugin {
 				$append_feeds = $this->filter_unknown_feeds(
 					$this->get_stored_array("append_feeds"));
 
+				$unhide_feeds = $this->filter_unknown_feeds(
+					$this->get_stored_array("unhide_feeds"));
+
 				$this->host->set($this, "enabled_feeds", $enabled_feeds);
 				$this->host->set($this, "append_feeds", $append_feeds);
+				$this->host->set($this, "unhide_feeds", $unhide_feeds);
 			?>
 
 			<?php if (count($enabled_feeds) > 0) { ?>
@@ -115,7 +120,9 @@ class Af_Readability extends Plugin {
 								<img src='<?= Feeds::_get_icon_url($f) ?>' style="max-height: 20px" />
 							<?php } else { ?> <i class='material-icons'>rss_feed</i> <?php } ?>
 							<a href='#'	onclick="CommonDialogs.editFeed(<?= $f ?>)">
-									<?= Feeds::_get_title($f, $this->host->get_owner_uid()) . " " . (in_array($f, $append_feeds) ? __("(append)") : "") ?>
+									<?= Feeds::_get_title($f, $this->host->get_owner_uid()) . " " .
+										(in_array($f, $append_feeds) ? __("(append)") : "") . " " .
+										(in_array($f, $unhide_feeds) ? __("(hidden content)") : "") ?>
 							</a>
 						</li>
 					<?php } ?>
@@ -128,6 +135,7 @@ class Af_Readability extends Plugin {
 	function hook_prefs_edit_feed($feed_id) {
 		$enabled_feeds = $this->get_stored_array("enabled_feeds");
 		$append_feeds = $this->get_stored_array("append_feeds");
+		$unhide_feeds = $this->get_stored_array("unhide_feeds");
 		?>
 
 		<header><?= __("Readability") ?></header>
@@ -144,6 +152,12 @@ class Af_Readability extends Plugin {
 					<?= __('Append to summary, instead of replacing it') ?>
 				</label>
 			</fieldset>
+			<fieldset>
+				<label class='checkbox'>
+					<?= \Controls\checkbox_tag("af_readability_unhide", in_array($feed_id, $unhide_feeds)) ?>
+					<?= __('Include content hidden with the "hidden" attribute (e.g. client-side paywalls)') ?>
+				</label>
+			</fieldset>
 		</section>
 		<?php
 	}
@@ -151,12 +165,15 @@ class Af_Readability extends Plugin {
 	function hook_prefs_save_feed($feed_id) {
 		$enabled_feeds = $this->get_stored_array("enabled_feeds");
 		$append_feeds = $this->get_stored_array("append_feeds");
+		$unhide_feeds = $this->get_stored_array("unhide_feeds");
 
 		$enable = checkbox_to_sql_bool($_POST["af_readability_enabled"] ?? "");
 		$append = checkbox_to_sql_bool($_POST["af_readability_append"] ?? "");
+		$unhide = checkbox_to_sql_bool($_POST["af_readability_unhide"] ?? "");
 
 		$enable_key = array_search($feed_id, $enabled_feeds);
 		$append_key = array_search($feed_id, $append_feeds);
+		$unhide_key = array_search($feed_id, $unhide_feeds);
 
 		if ($enable) {
 			if ($enable_key === false) {
@@ -178,8 +195,19 @@ class Af_Readability extends Plugin {
 			}
 		}
 
+		if ($unhide) {
+			if ($unhide_key === false) {
+				array_push($unhide_feeds, $feed_id);
+			}
+		} else {
+			if ($unhide_key !== false) {
+				unset($unhide_feeds[$unhide_key]);
+			}
+		}
+
 		$this->host->set($this, "enabled_feeds", $enabled_feeds);
 		$this->host->set($this, "append_feeds", $append_feeds);
+		$this->host->set($this, "unhide_feeds", $unhide_feeds);
 	}
 
 	function hook_article_filter_action($article, $action) {
@@ -193,10 +221,33 @@ class Af_Readability extends Plugin {
 	}
 
 	/**
+	 * Removes the "hidden" attribute from all elements, so that Readability
+	 * doesn't discard their content (some sites ship the full article in the
+	 * page and only hide part of it with this attribute, e.g. client-side paywalls).
+	 */
+	private function unhide_content(string $html) : string {
+		$html5 = new HTML5(['disable_html_ns' => true]);
+		$doc = $html5->loadHTML($html);
+
+		$nodes = (new DOMXPath($doc))->query('//*[@hidden]');
+
+		if (!$nodes || $nodes->length == 0)
+			return $html;
+
+		foreach ($nodes as $node) {
+			/** @var DOMElement $node */
+			$node->removeAttribute('hidden');
+		}
+
+		return $html5->saveHTML($doc);
+	}
+
+	/**
 	 * @param string $url
+	 * @param bool $unhide include content hidden with the "hidden" attribute
 	 * @return string|false
 	 */
-	public function extract_content(string $url) {
+	public function extract_content(string $url, bool $unhide = false) {
 
 		$tmp = UrlHelper::fetch([
 			"url" => $url,
@@ -220,6 +271,9 @@ class Af_Readability extends Plugin {
 			}
 
 			try {
+
+				if ($unhide)
+					$tmp = $this->unhide_content($tmp);
 
 				$r = new Readability(new Configuration([
 					'FixRelativeURLs'      => true,
@@ -270,7 +324,9 @@ class Af_Readability extends Plugin {
 	 */
 	function process_article(array $article, bool $append_mode) : array {
 
-		$extracted_content = $this->extract_content($article["link"]);
+		$unhide = in_array($article["feed"]["id"] ?? 0, $this->get_stored_array("unhide_feeds"));
+
+		$extracted_content = $this->extract_content($article["link"], $unhide);
 
 		# let's see if there's anything of value in there
 		$content_test = trim(strip_tags(Sanitizer::sanitize($extracted_content)));
@@ -360,7 +416,13 @@ class Af_Readability extends Plugin {
 		$ret = [];
 
 		if ($row = $sth->fetch()) {
-			$ret["content"] = Sanitizer::sanitize($this->extract_content($row["link"]));
+			$sth = $this->pdo->prepare("SELECT feed_id FROM ttrss_user_entries WHERE ref_id = ? AND owner_uid = ?");
+			$sth->execute([$article_id, $_SESSION['uid']]);
+
+			$feed_id = ($ue = $sth->fetch()) ? $ue["feed_id"] : null;
+			$unhide = $feed_id && in_array($feed_id, $this->get_stored_array("unhide_feeds"));
+
+			$ret["content"] = Sanitizer::sanitize($this->extract_content($row["link"], $unhide));
 		}
 
 		print json_encode($ret);
