@@ -7,6 +7,9 @@ use \Masterminds\HTML5;
 
 class Af_Readability extends Plugin {
 
+	/** User-Agent sent instead of the default one for feeds with the "browser_ua_feeds" option */
+	const BROWSER_USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0";
+
 	/** @var PluginHost $host */
 	private $host;
 
@@ -104,9 +107,13 @@ class Af_Readability extends Plugin {
 				$unhide_feeds = $this->filter_unknown_feeds(
 					$this->get_stored_array("unhide_feeds"));
 
+				$browser_ua_feeds = $this->filter_unknown_feeds(
+					$this->get_stored_array("browser_ua_feeds"));
+
 				$this->host->set($this, "enabled_feeds", $enabled_feeds);
 				$this->host->set($this, "append_feeds", $append_feeds);
 				$this->host->set($this, "unhide_feeds", $unhide_feeds);
+				$this->host->set($this, "browser_ua_feeds", $browser_ua_feeds);
 			?>
 
 			<?php if (count($enabled_feeds) > 0) { ?>
@@ -122,7 +129,8 @@ class Af_Readability extends Plugin {
 							<a href='#'	onclick="CommonDialogs.editFeed(<?= $f ?>)">
 									<?= Feeds::_get_title($f, $this->host->get_owner_uid()) . " " .
 										(in_array($f, $append_feeds) ? __("(append)") : "") . " " .
-										(in_array($f, $unhide_feeds) ? __("(hidden content)") : "") ?>
+										(in_array($f, $unhide_feeds) ? __("(hidden content)") : "") . " " .
+										(in_array($f, $browser_ua_feeds) ? __("(browser User-Agent)") : "") ?>
 							</a>
 						</li>
 					<?php } ?>
@@ -136,6 +144,7 @@ class Af_Readability extends Plugin {
 		$enabled_feeds = $this->get_stored_array("enabled_feeds");
 		$append_feeds = $this->get_stored_array("append_feeds");
 		$unhide_feeds = $this->get_stored_array("unhide_feeds");
+		$browser_ua_feeds = $this->get_stored_array("browser_ua_feeds");
 		?>
 
 		<header><?= __("Readability") ?></header>
@@ -158,6 +167,12 @@ class Af_Readability extends Plugin {
 					<?= __('Include content hidden with the "hidden" attribute (e.g. client-side paywalls)') ?>
 				</label>
 			</fieldset>
+			<fieldset>
+				<label class='checkbox'>
+					<?= \Controls\checkbox_tag("af_readability_browser_ua", in_array($feed_id, $browser_ua_feeds)) ?>
+					<?= __('Fetch articles with a web browser User-Agent (for sites rejecting the default one)') ?>
+				</label>
+			</fieldset>
 		</section>
 		<?php
 	}
@@ -166,14 +181,17 @@ class Af_Readability extends Plugin {
 		$enabled_feeds = $this->get_stored_array("enabled_feeds");
 		$append_feeds = $this->get_stored_array("append_feeds");
 		$unhide_feeds = $this->get_stored_array("unhide_feeds");
+		$browser_ua_feeds = $this->get_stored_array("browser_ua_feeds");
 
 		$enable = checkbox_to_sql_bool($_POST["af_readability_enabled"] ?? "");
 		$append = checkbox_to_sql_bool($_POST["af_readability_append"] ?? "");
 		$unhide = checkbox_to_sql_bool($_POST["af_readability_unhide"] ?? "");
+		$browser_ua = checkbox_to_sql_bool($_POST["af_readability_browser_ua"] ?? "");
 
 		$enable_key = array_search($feed_id, $enabled_feeds);
 		$append_key = array_search($feed_id, $append_feeds);
 		$unhide_key = array_search($feed_id, $unhide_feeds);
+		$browser_ua_key = array_search($feed_id, $browser_ua_feeds);
 
 		if ($enable) {
 			if ($enable_key === false) {
@@ -205,9 +223,20 @@ class Af_Readability extends Plugin {
 			}
 		}
 
+		if ($browser_ua) {
+			if ($browser_ua_key === false) {
+				array_push($browser_ua_feeds, $feed_id);
+			}
+		} else {
+			if ($browser_ua_key !== false) {
+				unset($browser_ua_feeds[$browser_ua_key]);
+			}
+		}
+
 		$this->host->set($this, "enabled_feeds", $enabled_feeds);
 		$this->host->set($this, "append_feeds", $append_feeds);
 		$this->host->set($this, "unhide_feeds", $unhide_feeds);
+		$this->host->set($this, "browser_ua_feeds", $browser_ua_feeds);
 	}
 
 	function hook_article_filter_action($article, $action) {
@@ -245,14 +274,20 @@ class Af_Readability extends Plugin {
 	/**
 	 * @param string $url
 	 * @param bool $unhide include content hidden with the "hidden" attribute
+	 * @param bool $browser_ua fetch with a web browser User-Agent instead of the default one
 	 * @return string|false
 	 */
-	public function extract_content(string $url, bool $unhide = false) {
+	public function extract_content(string $url, bool $unhide = false, bool $browser_ua = false) {
 
-		$tmp = UrlHelper::fetch([
+		$fetch_options = [
 			"url" => $url,
 			"http_accept" => "text/*",
-			"type" => "text/html"]);
+			"type" => "text/html"];
+
+		if ($browser_ua)
+			$fetch_options["useragent"] = self::BROWSER_USER_AGENT;
+
+		$tmp = UrlHelper::fetch($fetch_options);
 
 		if ($tmp && mb_strlen($tmp) < 1024 * 500) {
 			$tmpdoc = new DOMDocument("1.0", "UTF-8");
@@ -324,9 +359,11 @@ class Af_Readability extends Plugin {
 	 */
 	function process_article(array $article, bool $append_mode) : array {
 
-		$unhide = in_array($article["feed"]["id"] ?? 0, $this->get_stored_array("unhide_feeds"));
+		$feed_id = $article["feed"]["id"] ?? 0;
+		$unhide = in_array($feed_id, $this->get_stored_array("unhide_feeds"));
+		$browser_ua = in_array($feed_id, $this->get_stored_array("browser_ua_feeds"));
 
-		$extracted_content = $this->extract_content($article["link"], $unhide);
+		$extracted_content = $this->extract_content($article["link"], $unhide, $browser_ua);
 
 		# let's see if there's anything of value in there
 		$content_test = trim(strip_tags(Sanitizer::sanitize($extracted_content)));
@@ -421,8 +458,9 @@ class Af_Readability extends Plugin {
 
 			$feed_id = ($ue = $sth->fetch()) ? $ue["feed_id"] : null;
 			$unhide = $feed_id && in_array($feed_id, $this->get_stored_array("unhide_feeds"));
+			$browser_ua = $feed_id && in_array($feed_id, $this->get_stored_array("browser_ua_feeds"));
 
-			$ret["content"] = Sanitizer::sanitize($this->extract_content($row["link"], $unhide));
+			$ret["content"] = Sanitizer::sanitize($this->extract_content($row["link"], $unhide, $browser_ua));
 		}
 
 		print json_encode($ret);
